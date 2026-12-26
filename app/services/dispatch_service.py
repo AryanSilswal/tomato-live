@@ -198,7 +198,7 @@ async def dispatch_single_order(
     deliv_lat = float(order["delivery_lat"])
     deliv_lng = float(order["delivery_lng"])
 
-    surge_info = await compute_zone_surge(pool, redis, rest_lat, rest_lng, max_cache_age_sec=0.5)
+    surge_info = await compute_zone_surge(pool, redis, rest_lat, rest_lng, max_cache_age_sec=0.0)
     surge_multiplier = float(surge_info["surge_multiplier"])
     radii = [10, 25, 50] if surge_multiplier > 1.3 else [5, 15, 50]
 
@@ -418,8 +418,9 @@ async def dispatch_single_order(
         return "already_pending"
 
     if expires_epoch is not None:
+        redis_timeout_score = time.time() + float(settings.offer_ttl_seconds)
         pipe = redis.pipeline(transaction=False)
-        pipe.zadd("dispatch:offer_timeouts", {str(offer_id): expires_epoch})
+        pipe.zadd("dispatch:offer_timeouts", {str(offer_id): redis_timeout_score})
         pipe.publish(
             f"order:track:{order_id}",
             json.dumps(
@@ -835,8 +836,8 @@ async def expire_overdue_offers(pool: asyncpg.Pool, redis: aioredis.Redis) -> in
                 """,
                 offer_id,
             )
-            await redis.zrem("dispatch:offer_timeouts", str(offer_id))
             if row is not None:
+                await redis.zrem("dispatch:offer_timeouts", str(offer_id))
                 expired_count += 1
                 still_ready = await conn.fetchval(
                     """
@@ -847,6 +848,13 @@ async def expire_overdue_offers(pool: asyncpg.Pool, redis: aioredis.Redis) -> in
                 )
                 if still_ready:
                     orders_to_requeue.append(str(row["order_id"]))
+            else:
+                still_pending = await conn.fetchval(
+                    "SELECT 1 FROM dispatch_offers WHERE id = $1 AND status = 'PENDING'",
+                    offer_id,
+                )
+                if not still_pending:
+                    await redis.zrem("dispatch:offer_timeouts", str(offer_id))
 
     if orders_to_requeue:
         await redis.rpush("dispatch:queue", *orders_to_requeue)

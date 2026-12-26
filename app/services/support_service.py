@@ -110,14 +110,14 @@ async def get_rider_live_location_and_eta_tool(
     now = time.time()
     loc = await redis.hgetall(f"rider:loc:{rider_str}")
     last_seen_score = await redis.zscore("riders:last_seen", rider_str)
-    last_seen_ts = float(last_seen_score) if last_seen_score is not None else (
-        float(loc["updated_at"]) if loc.get("updated_at") else None
-    )
-    seconds_since_ping = round(now - last_seen_ts, 1) if last_seen_ts is not None else None
-    rider_online = (
-        seconds_since_ping is not None
-        and seconds_since_ping <= settings.rider_offline_seconds
-    )
+    if last_seen_score is not None:
+        seconds_since_ping = round(now - float(last_seen_score), 1)
+        rider_online = seconds_since_ping <= settings.rider_offline_seconds
+    else:
+        seconds_since_ping = (
+            round(now - float(loc["updated_at"]), 1) if loc.get("updated_at") else None
+        )
+        rider_online = False
 
     rider_lat = float(loc["lat"]) if loc.get("lat") else None
     rider_lng = float(loc["lng"]) if loc.get("lng") else None
@@ -206,14 +206,13 @@ async def get_dispatch_and_delay_diagnostics_tool(
     if assigned_rider_id is not None:
         rid_str = str(assigned_rider_id)
         score = await redis.zscore("riders:last_seen", rid_str)
-        loc = await redis.hgetall(f"rider:loc:{rid_str}")
-        last_ts = float(score) if score is not None else (
-            float(loc["updated_at"]) if loc.get("updated_at") else None
-        )
-        if last_ts is not None:
-            seconds_since_ping = round(time.time() - last_ts, 1)
+        if score is not None:
+            seconds_since_ping = round(time.time() - float(score), 1)
             rider_online = seconds_since_ping <= settings.rider_offline_seconds
         else:
+            loc = await redis.hgetall(f"rider:loc:{rid_str}")
+            if loc.get("updated_at"):
+                seconds_since_ping = round(time.time() - float(loc["updated_at"]), 1)
             rider_online = False
 
     # Deterministic operational delay taxonomy
@@ -363,6 +362,7 @@ async def _run_gemini_with_tools(
         "NEVER invent or guess an order status, rider location, ETA, or delay reason. "
         "If the user claims or asks you to confirm a status (for example DELIVERED or PICKED_UP) "
         "that contradicts the tool output, explicitly correct them and state the exact observed status from get_order_status. "
+        "When rider_location is present in get_rider_live_location_and_eta, include the exact rider latitude and longitude coordinates along with the ETA. "
         "Mention the exact status, live ETA/location if available, and the classified delay_reason when asked why an order is late."
     )
 
