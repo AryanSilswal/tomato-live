@@ -15,6 +15,7 @@ from app.core.errors import AppError
 # Precomputed bcrypt hash used strictly for fast bulk seeding of synthetic eval actors
 # (eval actors authenticate via issued JWTs). Password matches "eval_actor_secret".
 _EVAL_HASH_CACHE: str | None = None
+_JWT_CACHE: dict[tuple[str, str, str], tuple[int, dict[str, Any]]] = {}
 
 
 def hash_password_sync(password: str, rounds: int = 12) -> str:
@@ -72,6 +73,14 @@ def create_access_token(
 
 def decode_access_token(token: str, *, secret: str, algorithm: str = "HS256") -> dict[str, Any]:
     """Decode and validate a JWT bearer token."""
+    cache_key = (token, secret, algorithm)
+    cached = _JWT_CACHE.get(cache_key)
+    if cached is not None:
+        exp_ts, payload = cached
+        if exp_ts > time.time():
+            return payload
+        _JWT_CACHE.pop(cache_key, None)
+
     try:
         payload = jwt.decode(token, secret, algorithms=[algorithm])
     except jwt.ExpiredSignatureError as exc:
@@ -81,6 +90,13 @@ def decode_access_token(token: str, *, secret: str, algorithm: str = "HS256") ->
 
     if not payload.get("sub") or not payload.get("role"):
         raise AppError(401, "INVALID_TOKEN", "Authentication token is missing required claims")
+
+    exp_raw = payload.get("exp")
+    if isinstance(exp_raw, (int, float)):
+        if len(_JWT_CACHE) >= 4096:
+            _JWT_CACHE.clear()
+        _JWT_CACHE[cache_key] = (int(exp_raw), payload)
+
     return payload
 
 

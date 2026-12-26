@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import time
-import uuid
 
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -34,6 +33,7 @@ return {1, limit - current - 1, 0}
 """
 
 EXEMPT_PATHS = {"/", "/health", "/docs", "/openapi.json", "/redoc", "/favicon.ico"}
+_MEMBER_SEQ = 0
 
 
 class SlidingWindowRateLimitMiddleware:
@@ -75,9 +75,11 @@ class SlidingWindowRateLimitMiddleware:
             query_string=query_string,
             client_ip=client_ip,
         )
+        global _MEMBER_SEQ
         now_ms = int(time.time() * 1000)
         window_ms = 60_000
-        member = f"{now_ms}:{uuid.uuid4().hex[:8]}"
+        _MEMBER_SEQ = (_MEMBER_SEQ + 1) & 0xFFFFFFFF
+        member = f"{now_ms}:{_MEMBER_SEQ:x}"
 
         try:
             allowed, remaining, retry_after = await redis.eval(

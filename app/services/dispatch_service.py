@@ -17,6 +17,7 @@ from app.schemas.riders import OfferAcceptResponse, OfferSummary, RiderOffersRes
 logger = logging.getLogger(__name__)
 
 _SURGE_CELL_CACHE: dict[tuple[int, str], tuple[float, dict[str, Any]]] = {}
+_EMPTY_OFFERS_RESPONSE = RiderOffersResponse(offers=[])
 
 _OFFER_CLEAN_CAS_LUA = """
 local cur = redis.call('GET', KEYS[1]) or '0'
@@ -196,7 +197,7 @@ async def dispatch_single_order(
     deliv_lat = float(order["delivery_lat"])
     deliv_lng = float(order["delivery_lng"])
 
-    surge_info = await compute_zone_surge(pool, redis, rest_lat, rest_lng, max_cache_age_sec=0.2)
+    surge_info = await compute_zone_surge(pool, redis, rest_lat, rest_lng, max_cache_age_sec=0.75)
     surge_multiplier = float(surge_info["surge_multiplier"])
     radii = [10, 25, 50] if surge_multiplier > 1.3 else [5, 15, 50]
 
@@ -463,7 +464,7 @@ async def get_rider_pending_offers(
             is_known, offer_gen_raw, clean_gen_raw = await pipe.execute()
             gen_before = str(offer_gen_raw or "0")
             if is_known and clean_gen_raw is not None and str(clean_gen_raw) == gen_before:
-                return RiderOffersResponse(offers=[])
+                return _EMPTY_OFFERS_RESPONSE
         except Exception:
             pass
 

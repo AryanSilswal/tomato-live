@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
 
 from app.core.errors import AppError
 from app.schemas.riders import (
@@ -48,11 +48,14 @@ async def list_rider_offers(
 ) -> RiderOffersResponse:
     """List currently active, non-expired PENDING dispatch offers for a rider."""
     _assert_rider_access(current_user, rider_id)
-    return await get_rider_pending_offers(
+    res = await get_rider_pending_offers(
         request.app.state.db_pool,
         rider_id,
         redis=request.app.state.redis,
     )
+    if not res.offers:
+        return Response(content=b'{"offers":[]}', media_type="application/json")
+    return res
 
 
 @router.post("/{rider_id}/offers/{offer_id}/accept", response_model=OfferAcceptResponse)
