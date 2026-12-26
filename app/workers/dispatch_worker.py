@@ -31,10 +31,7 @@ class DispatchWorkerManager:
     async def start(self) -> None:
         self._stop_event.clear()
         self._tasks = [
-            *(
-                asyncio.create_task(self._dispatch_consumer_loop(), name=f"dispatch-consumer-{idx}")
-                for idx in range(4)
-            ),
+            asyncio.create_task(self._dispatch_consumer_loop(), name="dispatch-consumer"),
             asyncio.create_task(self._offer_timeout_reaper_loop(), name="offer-timeout-reaper"),
             asyncio.create_task(self._offline_rider_reaper_loop(), name="offline-rider-reaper"),
         ]
@@ -50,26 +47,60 @@ class DispatchWorkerManager:
         logger.info("Stopped background dispatch worker tasks")
 
     async def _dispatch_consumer_loop(self) -> None:
-        while not self._stop_event.is_set():
-            try:
-                item = await self.redis.blpop("dispatch:queue", timeout=1)
-                if not item:
-                    continue
-                _, order_id_str = item
-                try:
-                    order_id = uuid.UUID(order_id_str)
-                except ValueError:
-                    logger.warning("Ignoring malformed order_id on dispatch:queue: %r", order_id_str)
-                    continue
+        dispatch_sem = asyncio.Semaphore(4)
+        in_flight: set[asyncio.Task] = set()
 
-                await dispatch_single_order(self.pool, self.redis, order_id)
+        async def _run_one(oid: uuid.UUID) -> None:
+            try:
+                await dispatch_single_order(self.pool, self.redis, oid)
             except asyncio.CancelledError:
-                break
-            except RedisTimeoutError:
-                continue
+                raise
             except Exception as exc:
-                logger.exception("Error in dispatch consumer loop", exc_info=exc)
-                await asyncio.sleep(0.5)
+                logger.exception("Error dispatching order %s", oid, exc_info=exc)
+            finally:
+                dispatch_sem.release()
+
+        try:
+            while not self._stop_event.is_set():
+                await dispatch_sem.acquire()
+                acquired = True
+                try:
+                    item = await self.redis.blpop("dispatch:queue", timeout=1)
+                    if not item:
+                        dispatch_sem.release()
+                        acquired = False
+                        continue
+                    _, order_id_str = item
+                    try:
+                        order_id = uuid.UUID(order_id_str)
+                    except ValueError:
+                        dispatch_sem.release()
+                        acquired = False
+                        logger.warning("Ignoring malformed order_id on dispatch:queue: %r", order_id_str)
+                        continue
+
+                    task = asyncio.create_task(_run_one(order_id))
+                    in_flight.add(task)
+                    task.add_done_callback(in_flight.discard)
+                    acquired = False
+                except asyncio.CancelledError:
+                    if acquired:
+                        dispatch_sem.release()
+                    break
+                except RedisTimeoutError:
+                    if acquired:
+                        dispatch_sem.release()
+                    continue
+                except Exception as exc:
+                    if acquired:
+                        dispatch_sem.release()
+                    logger.exception("Error in dispatch consumer loop", exc_info=exc)
+                    await asyncio.sleep(0.5)
+        finally:
+            for t in list(in_flight):
+                t.cancel()
+            if in_flight:
+                await asyncio.gather(*in_flight, return_exceptions=True)
 
     async def _offer_timeout_reaper_loop(self) -> None:
         settings = get_settings()

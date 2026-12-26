@@ -18,6 +18,14 @@ logger = logging.getLogger(__name__)
 
 _SURGE_CELL_CACHE: dict[tuple[int, str], tuple[float, dict[str, Any]]] = {}
 
+_OFFER_CLEAN_CAS_LUA = """
+local cur = redis.call('GET', KEYS[1]) or '0'
+if cur == ARGV[1] then
+    redis.call('SETEX', KEYS[2], 120, ARGV[1])
+end
+return cur
+"""
+
 
 async def compute_zone_surge(
     pool: asyncpg.Pool,
@@ -409,8 +417,11 @@ async def dispatch_single_order(
 
     if expires_epoch is not None:
         redis_timeout_score = time.time() + float(settings.offer_ttl_seconds)
+        gen_key = f"rider:offer_gen:{chosen_rider_id}"
         pipe = redis.pipeline(transaction=False)
         pipe.zadd("dispatch:offer_timeouts", {str(offer_id): redis_timeout_score})
+        pipe.incr(gen_key)
+        pipe.expire(gen_key, 3600)
         pipe.publish(
             f"order:track:{order_id}",
             json.dumps(
@@ -434,8 +445,26 @@ async def dispatch_single_order(
 async def get_rider_pending_offers(
     pool: asyncpg.Pool,
     rider_id: uuid.UUID,
+    redis: aioredis.Redis | None = None,
 ) -> RiderOffersResponse:
-    """Return all active, non-expired PENDING offers for a rider in one query."""
+    """Return all active, non-expired PENDING offers for a rider, using a race-free Redis CAS empty cache."""
+    gen_key = f"rider:offer_gen:{rider_id}"
+    clean_key = f"rider:clean_gen:{rider_id}"
+    gen_before = "0"
+
+    if redis is not None:
+        try:
+            pipe = redis.pipeline(transaction=False)
+            pipe.sismember("riders:known", str(rider_id))
+            pipe.get(gen_key)
+            pipe.get(clean_key)
+            is_known, offer_gen_raw, clean_gen_raw = await pipe.execute()
+            gen_before = str(offer_gen_raw or "0")
+            if is_known and clean_gen_raw is not None and str(clean_gen_raw) == gen_before:
+                return RiderOffersResponse(offers=[])
+        except Exception:
+            pass
+
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             """
@@ -463,6 +492,13 @@ async def get_rider_pending_offers(
         raise AppError(404, "RIDER_NOT_FOUND", f"Rider '{rider_id}' not found")
 
     offers_raw = row["offers"] if isinstance(row["offers"], list) else json.loads(row["offers"])
+    if not offers_raw and redis is not None:
+        try:
+            await redis.eval(_OFFER_CLEAN_CAS_LUA, 2, gen_key, clean_key, gen_before)
+            await redis.sadd("riders:known", str(rider_id))
+        except Exception:
+            pass
+
     return RiderOffersResponse(
         offers=[OfferSummary(offer_id=item["offer_id"], order_id=item["order_id"]) for item in offers_raw]
     )

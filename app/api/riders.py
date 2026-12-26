@@ -48,7 +48,11 @@ async def list_rider_offers(
 ) -> RiderOffersResponse:
     """List currently active, non-expired PENDING dispatch offers for a rider."""
     _assert_rider_access(current_user, rider_id)
-    return await get_rider_pending_offers(request.app.state.db_pool, rider_id)
+    return await get_rider_pending_offers(
+        request.app.state.db_pool,
+        rider_id,
+        redis=request.app.state.redis,
+    )
 
 
 @router.post("/{rider_id}/offers/{offer_id}/accept", response_model=OfferAcceptResponse)

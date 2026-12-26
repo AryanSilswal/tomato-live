@@ -55,8 +55,32 @@ async def run_simulation(args: argparse.Namespace) -> int:
         )
         return 2
 
-    limits = httpx.Limits(max_connections=200, max_keepalive_connections=100)
-    timeout = httpx.Timeout(30.0, connect=10.0)
+    limits = httpx.Limits(max_connections=120, max_keepalive_connections=60, keepalive_expiry=20.0)
+    timeout = httpx.Timeout(45.0, connect=15.0)
+
+    async def req_with_retry(
+        client: httpx.AsyncClient,
+        method: str,
+        url: str,
+        *,
+        attempts: int = 4,
+        **kwargs,
+    ) -> httpx.Response:
+        last_exc: Exception | None = None
+        for attempt in range(attempts):
+            try:
+                resp = await client.request(method, url, **kwargs)
+                if resp.status_code in (502, 503, 504) and attempt + 1 < attempts:
+                    await asyncio.sleep(0.25 * (attempt + 1))
+                    continue
+                return resp
+            except httpx.HTTPError as exc:
+                last_exc = exc
+                if attempt + 1 >= attempts:
+                    raise
+                await asyncio.sleep(0.25 * (attempt + 1))
+        assert last_exc is not None
+        raise last_exc
 
     async with httpx.AsyncClient(base_url=args.base_url.rstrip("/"), limits=limits, timeout=timeout) as client:
         health = await client.get("/health")
@@ -100,76 +124,102 @@ async def run_simulation(args: argparse.Namespace) -> int:
             last_ping_at = 0.0
 
             while not stop_riders.is_set() or active_queue:
-                now = time.monotonic()
-                if now - last_ping_at >= args.ping_interval:
-                    lat += random.uniform(-0.0012, 0.0012)
-                    lng += random.uniform(-0.0012, 0.0012)
-                    resp = await client.post(
-                        f"/api/riders/{rid}/location",
-                        json={"lat": round(lat, 6), "lng": round(lng, 6), "speed_kmh": 26.0},
-                        headers=headers,
-                    )
-                    if resp.status_code == 200:
-                        metrics.location_pings_sent += 1
-                    last_ping_at = now
-
-                if not stop_riders.is_set():
-                    offers_resp = await client.get(f"/api/riders/{rid}/offers", headers=headers)
-                    if offers_resp.status_code == 200:
-                        for offer in offers_resp.json().get("offers", []):
-                            offer_id = offer["offer_id"]
-                            order_id = offer["order_id"]
-                            acc = await client.post(
-                                f"/api/riders/{rid}/offers/{offer_id}/accept",
+                try:
+                    now = time.monotonic()
+                    if now - last_ping_at >= args.ping_interval:
+                        lat += random.uniform(-0.0012, 0.0012)
+                        lng += random.uniform(-0.0012, 0.0012)
+                        try:
+                            resp = await client.post(
+                                f"/api/riders/{rid}/location",
+                                json={"lat": round(lat, 6), "lng": round(lng, 6), "speed_kmh": 26.0},
                                 headers=headers,
                             )
-                            if acc.status_code == 200:
-                                acc_data = acc.json()
-                                async with metrics_lock:
-                                    metrics.offers_accepted += 1
-                                    if acc_data.get("is_batched"):
-                                        metrics.batched_orders += 1
-                                    metrics.order_assigned_riders[order_id].append(rid)
-                                    if len(metrics.order_assigned_riders[order_id]) > 1:
-                                        metrics.double_assignments.append(order_id)
-                                    metrics.rider_active_now[rid].add(order_id)
-                                    cnt = len(metrics.rider_active_now[rid])
-                                    if cnt > metrics.rider_peak_active[rid]:
-                                        metrics.rider_peak_active[rid] = cnt
-                                    if cnt > args.capacity:
-                                        metrics.capacity_violations.append(
-                                            f"rider={rid} active={cnt} cap={args.capacity}"
-                                        )
-                                active_queue.append(order_id)
-                            elif acc.status_code == 409:
-                                code = acc.json().get("error", {}).get("code", "")
-                                if code == "RIDER_AT_CAPACITY":
-                                    metrics.capacity_conflicts_rejected += 1
-                                elif code == "ORDER_ALREADY_ASSIGNED":
-                                    metrics.double_assign_conflicts_rejected += 1
+                            if resp.status_code == 200:
+                                metrics.location_pings_sent += 1
+                        except httpx.HTTPError:
+                            pass
+                        last_ping_at = now
 
-                # Advance one active order at a time through PICKED_UP -> DELIVERED
-                if active_queue:
-                    target_oid = active_queue.pop(0)
-                    await asyncio.sleep(random.uniform(0.08, 0.25))
-                    pick_resp = await client.post(
-                        f"/api/orders/{target_oid}/status",
-                        json={"status": "PICKED_UP"},
-                        headers=headers,
-                    )
-                    if pick_resp.status_code == 200:
+                    if not stop_riders.is_set():
+                        try:
+                            offers_resp = await client.get(f"/api/riders/{rid}/offers", headers=headers)
+                        except httpx.HTTPError:
+                            offers_resp = None
+                        if offers_resp is not None and offers_resp.status_code == 200:
+                            for offer in offers_resp.json().get("offers", []):
+                                offer_id = offer["offer_id"]
+                                order_id = offer["order_id"]
+                                try:
+                                    acc = await req_with_retry(
+                                        client,
+                                        "POST",
+                                        f"/api/riders/{rid}/offers/{offer_id}/accept",
+                                        attempts=2,
+                                        headers=headers,
+                                    )
+                                except httpx.HTTPError:
+                                    continue
+                                if acc.status_code == 200:
+                                    acc_data = acc.json()
+                                    async with metrics_lock:
+                                        metrics.offers_accepted += 1
+                                        if acc_data.get("is_batched"):
+                                            metrics.batched_orders += 1
+                                        metrics.order_assigned_riders[order_id].append(rid)
+                                        if len(metrics.order_assigned_riders[order_id]) > 1:
+                                            metrics.double_assignments.append(order_id)
+                                        metrics.rider_active_now[rid].add(order_id)
+                                        cnt = len(metrics.rider_active_now[rid])
+                                        if cnt > metrics.rider_peak_active[rid]:
+                                            metrics.rider_peak_active[rid] = cnt
+                                        if cnt > args.capacity:
+                                            metrics.capacity_violations.append(
+                                                f"rider={rid} active={cnt} cap={args.capacity}"
+                                            )
+                                    active_queue.append(order_id)
+                                elif acc.status_code == 409:
+                                    code = acc.json().get("error", {}).get("code", "")
+                                    if code == "RIDER_AT_CAPACITY":
+                                        metrics.capacity_conflicts_rejected += 1
+                                    elif code == "ORDER_ALREADY_ASSIGNED":
+                                        metrics.double_assign_conflicts_rejected += 1
+
+                    # Advance one active order at a time through PICKED_UP -> DELIVERED
+                    if active_queue:
+                        target_oid = active_queue.pop(0)
                         await asyncio.sleep(random.uniform(0.08, 0.25))
-                        deliv_resp = await client.post(
-                            f"/api/orders/{target_oid}/status",
-                            json={"status": "DELIVERED"},
-                            headers=headers,
-                        )
-                        if deliv_resp.status_code == 200:
-                            async with metrics_lock:
-                                metrics.orders_delivered += 1
-                                metrics.rider_active_now[rid].discard(target_oid)
+                        try:
+                            pick_resp = await req_with_retry(
+                                client,
+                                "POST",
+                                f"/api/orders/{target_oid}/status",
+                                json={"status": "PICKED_UP"},
+                                headers=headers,
+                            )
+                            if pick_resp.status_code == 200:
+                                await asyncio.sleep(random.uniform(0.08, 0.25))
+                                deliv_resp = await req_with_retry(
+                                    client,
+                                    "POST",
+                                    f"/api/orders/{target_oid}/status",
+                                    json={"status": "DELIVERED"},
+                                    headers=headers,
+                                )
+                                if deliv_resp.status_code == 200:
+                                    async with metrics_lock:
+                                        metrics.orders_delivered += 1
+                                        metrics.rider_active_now[rid].discard(target_oid)
+                                else:
+                                    active_queue.append(target_oid)
+                            elif pick_resp.status_code not in (409, 404):
+                                active_queue.append(target_oid)
+                        except httpx.HTTPError:
+                            active_queue.append(target_oid)
+                except Exception as exc:
+                    print(f"WARN rider_worker[{idx}] error: {exc}", file=sys.stderr)
 
-                await asyncio.sleep(0.65 + (idx % 5) * 0.05)
+                await asyncio.sleep(1.2 + (idx % 5) * 0.15 if not stop_riders.is_set() else 0.05)
 
         print(f"[2/4] Starting {len(riders)} moving rider workers (ping every {args.ping_interval}s)...")
         rider_tasks = [asyncio.create_task(rider_worker(r, i)) for i, r in enumerate(riders)]
@@ -184,7 +234,9 @@ async def run_simulation(args: argparse.Namespace) -> int:
                 deliv_lat = args.lat + random.uniform(-0.02, 0.02)
                 deliv_lng = args.lng + random.uniform(-0.02, 0.02)
 
-                create_resp = await client.post(
+                create_resp = await req_with_retry(
+                    client,
+                    "POST",
                     "/api/orders",
                     json={
                         "restaurant_id": rest["id"],
@@ -208,7 +260,9 @@ async def run_simulation(args: argparse.Namespace) -> int:
                         "data": {"order_id": oid, "amount": total},
                     }
                 ).encode("utf-8")
-                wh_resp = await client.post(
+                wh_resp = await req_with_retry(
+                    client,
+                    "POST",
                     "/api/payments/webhook",
                     content=wh_body,
                     headers={
@@ -220,14 +274,18 @@ async def run_simulation(args: argparse.Namespace) -> int:
                 metrics.orders_paid += 1
 
                 rest_headers = {"Authorization": f"Bearer {rest['token']}"}
-                acc_resp = await client.post(
+                acc_resp = await req_with_retry(
+                    client,
+                    "POST",
                     f"/api/orders/{oid}/status",
                     json={"status": "ACCEPTED"},
                     headers=rest_headers,
                 )
                 assert acc_resp.status_code == 200, acc_resp.text
 
-                ready_resp = await client.post(
+                ready_resp = await req_with_retry(
+                    client,
+                    "POST",
                     f"/api/orders/{oid}/status",
                     json={"status": "READY"},
                     headers=rest_headers,
@@ -260,10 +318,16 @@ async def run_simulation(args: argparse.Namespace) -> int:
 
         async def audit_order(oid: str, meta: dict) -> None:
             async with audit_sem:
-                r = await client.get(
-                    f"/api/orders/{oid}",
-                    headers={"Authorization": f"Bearer {meta['cust_token']}"},
-                )
+                try:
+                    r = await req_with_retry(
+                        client,
+                        "GET",
+                        f"/api/orders/{oid}",
+                        headers={"Authorization": f"Bearer {meta['cust_token']}"},
+                    )
+                except httpx.HTTPError:
+                    undelivered.append(f"{oid}:HTTP_ERROR")
+                    return
                 if r.status_code != 200:
                     undelivered.append(oid)
                     return

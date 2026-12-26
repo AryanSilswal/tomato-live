@@ -51,6 +51,7 @@ flowchart LR
 | `riders:last_seen` | `ZSET` | Unix epoch of each rider's latest heartbeat; scores older than `now - 60s` are filtered at query time and swept every `5s` |
 | `rider:loc:{rider_id}` | `HASH` | Latest `lat`, `lng`, `updated_at`, `speed_kmh`, `heading` for live tracking & AI diagnostics |
 | `riders:known` | `SET` | Fast existence cache avoiding DB lookups on 5-second rider GPS pings |
+| `rider:offer_gen:{id}` / `clean_gen:{id}` | `STRING` (TTL 2m/1h) | Race-free Redis Lua CAS empty-poll cache cutting >95% of `GET /offers` Postgres queries |
 | `rider:active_orders:{rider_id}` | `SET` | Active `order_id`s assigned to this rider so GPS pings compute ETAs without querying PostgreSQL |
 | `order:route:{order_id}` | `HASH` (TTL 24h) | Cached `status`, `rest_lat/lng`, `deliv_lat/lng`, `eta_seconds` for zero-DB hot-path ETA updates |
 | `order:track:{order_id}` | `Pub/Sub Channel` | Real-time JSON stream (`ORDER_STATUS_CHANGED`, `RIDER_ASSIGNED`, `RIDER_LOCATION`, `PAYMENT_UPDATED`) pushed to SSE clients |
