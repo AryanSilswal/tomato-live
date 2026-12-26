@@ -230,7 +230,8 @@ async def create_order(
                     customer_id,
                 )
 
-    await redis.hset(
+    pipe = redis.pipeline(transaction=False)
+    pipe.hset(
         f"order:route:{order_id}",
         mapping={
             "status": "PLACED",
@@ -241,7 +242,8 @@ async def create_order(
             "eta_seconds": str(eta_seconds or 0),
         },
     )
-    await redis.expire(f"order:route:{order_id}", 86400)
+    pipe.expire(f"order:route:{order_id}", 86400)
+    await pipe.execute()
     return 201, order_dict
 
 

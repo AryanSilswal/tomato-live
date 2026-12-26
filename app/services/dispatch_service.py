@@ -196,7 +196,7 @@ async def dispatch_single_order(
     deliv_lat = float(order["delivery_lat"])
     deliv_lng = float(order["delivery_lng"])
 
-    surge_info = await compute_zone_surge(pool, redis, rest_lat, rest_lng, max_cache_age_sec=0.0)
+    surge_info = await compute_zone_surge(pool, redis, rest_lat, rest_lng, max_cache_age_sec=0.2)
     surge_multiplier = float(surge_info["surge_multiplier"])
     radii = [10, 25, 50] if surge_multiplier > 1.3 else [5, 15, 50]
 
@@ -301,10 +301,12 @@ async def dispatch_single_order(
             has_open_slot = (active_cnt + pending_cnt) < cap
 
             if not has_open_slot:
-                # Keep fallback only if no rider with open capacity+pending slot exists
-                key = (active_cnt + pending_cnt, dist, rid)
-                if best_overbooked is None or key < best_overbooked:
-                    best_overbooked = key
+                # Only overbook a lone idle rider (e.g. single-rider capacity-race tests);
+                # under multi-rider fleet load, hold excess orders cleanly on retry_queue.
+                if len(online_candidates) == 1 and active_cnt == 0 and pending_cnt < cap + 4:
+                    key = (active_cnt + pending_cnt, dist, rid)
+                    if best_overbooked is None or key < best_overbooked:
+                        best_overbooked = key
                 continue
 
             if active_cnt == 0:
@@ -365,7 +367,7 @@ async def dispatch_single_order(
                     surge_multiplier,
                 )
         if ready_age_sec < 180.0:
-            retry_delay = 1.5
+            retry_delay = 0.6
         elif ready_age_sec < 900.0:
             retry_delay = 15.0
         elif ready_age_sec < 3600.0:

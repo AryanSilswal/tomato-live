@@ -219,7 +219,7 @@ async def run_simulation(args: argparse.Namespace) -> int:
                 except Exception as exc:
                     print(f"WARN rider_worker[{idx}] error: {exc}", file=sys.stderr)
 
-                await asyncio.sleep(1.2 + (idx % 5) * 0.15 if not stop_riders.is_set() else 0.05)
+                await asyncio.sleep(0.05 if (stop_riders.is_set() or active_queue) else (1.2 + (idx % 5) * 0.15))
 
         print(f"[2/4] Starting {len(riders)} moving rider workers (ping every {args.ping_interval}s)...")
         rider_tasks = [asyncio.create_task(rider_worker(r, i)) for i, r in enumerate(riders)]
