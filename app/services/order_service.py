@@ -321,6 +321,12 @@ async def transition_order_status(
             if not is_actor_on_order and not is_unassigned_rider_pickup:
                 raise AppError(403, "FORBIDDEN", "You do not have permission to update this order")
 
+            # Reject customers trying any fulfillment status and riders trying restaurant/cancel statuses
+            if current_user.role == "customer" and target != "CANCELLED":
+                raise AppError(403, "FORBIDDEN", f"Customers cannot transition orders to '{target}'")
+            if current_user.role == "rider" and target in ("ACCEPTED", "READY", "CANCELLED"):
+                raise AppError(403, "FORBIDDEN", f"Riders cannot transition orders to '{target}'")
+
             if (current, target) not in ALLOWED_TRANSITIONS:
                 raise AppError(
                     409,

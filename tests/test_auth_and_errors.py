@@ -121,6 +121,23 @@ async def test_rbac_validation_and_error_format(client, seed_actors):
     assert wrong_rider.status_code == 403
     assert_error_envelope(wrong_rider.json(), "FORBIDDEN")
 
+    # Customer cannot mark order READY or DELIVERED -> 403
+    order_obj = (
+        await client.post(
+            "/api/orders",
+            json={"restaurant_id": actors["restaurants"][0]["id"], "total": 120.0},
+            headers={"Authorization": f"Bearer {cust['token']}"},
+        )
+    ).json()
+    for forbidden_target in ("READY", "DELIVERED"):
+        cust_forbidden = await client.post(
+            f"/api/orders/{order_obj['id']}/status",
+            json={"status": forbidden_target},
+            headers={"Authorization": f"Bearer {cust['token']}"},
+        )
+        assert cust_forbidden.status_code == 403
+        assert_error_envelope(cust_forbidden.json(), "FORBIDDEN")
+
     # Validation error -> 422 unified envelope
     invalid_geo = await client.post(
         f"/api/riders/{rider1['id']}/location",
