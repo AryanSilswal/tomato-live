@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
@@ -377,15 +378,42 @@ async def _run_gemini_with_tools(
     tool_outputs: dict[str, Any] = {}
 
     for _ in range(4):
-        response = await client.aio.models.generate_content(
-            model=model,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                system_instruction=system_instruction,
-                tools=[tools],
-                temperature=0.0,
-            ),
-        )
+        response = None
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                response = await client.aio.models.generate_content(
+                    model=model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_instruction,
+                        tools=[tools],
+                        temperature=0.0,
+                    ),
+                )
+                break
+            except Exception as exc:
+                last_exc = exc
+                msg = str(exc).upper()
+                is_transient = any(
+                    tok in msg
+                    for tok in (
+                        "503",
+                        "UNAVAILABLE",
+                        "502",
+                        "504",
+                        "429",
+                        "RESOURCE_EXHAUSTED",
+                        "TIMED OUT",
+                        "TIMEOUT",
+                    )
+                )
+                if not is_transient or attempt == 2:
+                    raise
+                await asyncio.sleep(0.6 * (attempt + 1))
+
+        if response is None and last_exc is not None:
+            raise last_exc
 
         if not response.function_calls:
             text = (response.text or "").strip()
