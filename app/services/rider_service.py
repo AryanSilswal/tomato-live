@@ -11,6 +11,8 @@ from app.core.errors import AppError
 from app.core.geo import estimate_eta_seconds, eta_minutes_from_seconds
 from app.schemas.riders import RiderLocationAck, RiderLocationPing
 
+_KNOWN_RIDERS_CACHE: set[tuple[int, str]] = set()
+
 
 async def ingest_rider_location(
     *,
@@ -21,16 +23,21 @@ async def ingest_rider_location(
 ) -> RiderLocationAck:
     """Record high-frequency rider GPS ping in Redis only and update active order ETAs."""
     rider_key = str(rider_id)
+    cache_key = (id(redis), rider_key)
     now_unix = int(time.time())
 
-    # Verify rider exists in Redis or Postgres (cached in Redis set riders:known for speed)
-    is_known = await redis.sismember("riders:known", rider_key)
-    if not is_known:
-        async with pool.acquire() as conn:
-            exists = await conn.fetchval("SELECT 1 FROM riders WHERE id = $1", rider_id)
-        if not exists:
-            raise AppError(404, "RIDER_NOT_FOUND", f"Rider '{rider_id}' not found")
-        await redis.sadd("riders:known", rider_key)
+    # Verify rider exists once per process/Redis lifecycle without extra RTT on every 5s ping
+    if cache_key not in _KNOWN_RIDERS_CACHE:
+        is_known = await redis.sismember("riders:known", rider_key)
+        if not is_known:
+            async with pool.acquire() as conn:
+                exists = await conn.fetchval("SELECT 1 FROM riders WHERE id = $1", rider_id)
+            if not exists:
+                raise AppError(404, "RIDER_NOT_FOUND", f"Rider '{rider_id}' not found")
+            await redis.sadd("riders:known", rider_key)
+        if len(_KNOWN_RIDERS_CACHE) > 10_000:
+            _KNOWN_RIDERS_CACHE.clear()
+        _KNOWN_RIDERS_CACHE.add(cache_key)
 
     loc_mapping = {
         "lat": str(ping.lat),

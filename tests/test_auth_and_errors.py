@@ -14,6 +14,11 @@ def assert_error_envelope(body: dict, expected_code: str | None = None) -> None:
 
 
 async def test_health_and_docs(client):
+    root = await client.get("/")
+    assert root.status_code == 200
+    assert root.json()["service"] == "Tomato Live"
+    assert root.json()["docs"] == "/docs"
+
     health = await client.get("/health")
     assert health.status_code == 200
     assert health.json() == {"status": "ok", "postgres": "up", "redis": "up"}

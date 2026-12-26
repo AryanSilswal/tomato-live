@@ -12,6 +12,7 @@ from app.core.errors import register_exception_handlers
 from app.core.rate_limit import SlidingWindowRateLimitMiddleware
 from app.db.postgres import create_db_pool, run_migrations, seed_demo_accounts
 from app.db.redis_client import create_redis_client
+from app.services.tracking_service import TrackingBroadcaster
 from app.workers.dispatch_worker import DispatchWorkerManager
 
 
@@ -33,17 +34,21 @@ async def lifespan(app: FastAPI):
     await seed_demo_accounts(db_pool)
 
     redis = await create_redis_client(settings.redis_url)
+    broadcaster = TrackingBroadcaster(settings.redis_url)
     worker_manager = DispatchWorkerManager(db_pool, redis)
 
     app.state.db_pool = db_pool
     app.state.redis = redis
+    app.state.broadcaster = broadcaster
     app.state.worker_manager = worker_manager
 
+    await broadcaster.start()
     await worker_manager.start()
     try:
         yield
     finally:
         await worker_manager.stop()
+        await broadcaster.stop()
         await redis.aclose()
         await db_pool.close()
 

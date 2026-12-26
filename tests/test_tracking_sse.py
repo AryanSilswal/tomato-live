@@ -116,3 +116,54 @@ async def test_sse_live_tracking_snapshot_status_and_eta_updates(make_client):
     ).json()
     assert latest_order["rider_location"]["lat"] == events[2]["rider_location"]["lat"]
     assert latest_order["eta_seconds"] == events[2]["eta_seconds"]
+
+
+async def test_sse_multiplexed_fanout_to_multiple_subscribers(make_client):
+    client, app = await make_client()
+    actors = (
+        await client.post(
+            "/api/eval/actors",
+            json={"riders": 1, "restaurants": 1, "customers": 1, "near": {"lat": 12.9716, "lng": 77.5946}},
+        )
+    ).json()
+    rest = actors["restaurants"][0]
+    cust = actors["customers"][0]
+
+    order = (
+        await client.post(
+            "/api/orders",
+            json={"restaurant_id": rest["id"], "total": 200.0},
+            headers={"Authorization": f"Bearer {cust['token']}"},
+        )
+    ).json()
+    order_id = order["id"]
+
+    async def listen_two_events() -> list[dict]:
+        items: list[dict] = []
+        async with client.stream(
+            "GET",
+            f"/api/orders/{order_id}/track?max_events=2",
+            headers={"Authorization": f"Bearer {cust['token']}"},
+        ) as resp:
+            assert resp.status_code == 200
+            async for line in resp.aiter_lines():
+                if line.startswith("data: "):
+                    items.append(json.loads(line[6:]))
+        return items
+
+    async def trigger_payment() -> None:
+        await asyncio.sleep(0.25)
+        wh = await pay_order(client, order_id, 200.0)
+        assert wh.status_code == 200
+
+    results = await asyncio.gather(
+        listen_two_events(),
+        listen_two_events(),
+        listen_two_events(),
+        trigger_payment(),
+    )
+    for stream_events in results[:3]:
+        assert len(stream_events) == 2
+        assert stream_events[0]["event"] == "SNAPSHOT"
+        assert stream_events[1]["event"] == "PAYMENT_UPDATED"
+    assert app.state.broadcaster.active_subscriber_count() == 0

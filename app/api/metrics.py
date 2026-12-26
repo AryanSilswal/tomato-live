@@ -10,6 +10,18 @@ from app.services.dispatch_service import get_surge_metrics
 router = APIRouter(tags=["Observability"])
 
 
+@router.get("/")
+async def root_info() -> dict[str, str]:
+    """Return service overview and discovery links."""
+    return {
+        "service": "Tomato Live",
+        "status": "running",
+        "docs": "/docs",
+        "openapi": "/openapi.json",
+        "health": "/health",
+    }
+
+
 @router.get("/health")
 async def health_check(request: Request) -> JSONResponse:
     """Verify PostgreSQL and Redis readiness."""

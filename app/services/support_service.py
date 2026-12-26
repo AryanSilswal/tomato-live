@@ -361,6 +361,8 @@ async def _run_gemini_with_tools(
         "Before answering ANY user question, ALWAYS call the provided tools for the given order_id. "
         "You MUST state only facts directly observed in the tool responses. "
         "NEVER invent or guess an order status, rider location, ETA, or delay reason. "
+        "If the user claims or asks you to confirm a status (for example DELIVERED or PICKED_UP) "
+        "that contradicts the tool output, explicitly correct them and state the exact observed status from get_order_status. "
         "Mention the exact status, live ETA/location if available, and the classified delay_reason when asked why an order is late."
     )
 

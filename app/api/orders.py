@@ -74,18 +74,22 @@ async def stream_order_tracking(
     current_user: CurrentUser = Depends(get_sse_user),
 ) -> StreamingResponse:
     """Stream live order status, rider GPS coordinates, and ETA updates over SSE."""
-    snapshot = await get_order_details(
-        pool=request.app.state.db_pool,
-        redis=request.app.state.redis,
-        current_user=current_user,
-        order_id=order_id,
-    )
-    redis = request.app.state.redis
-    channel = f"order:track:{order_id}"
+    broadcaster = request.app.state.broadcaster
+    order_key = str(order_id)
+    queue = broadcaster.subscribe(order_key)
+
+    try:
+        snapshot = await get_order_details(
+            pool=request.app.state.db_pool,
+            redis=request.app.state.redis,
+            current_user=current_user,
+            order_id=order_id,
+        )
+    except Exception:
+        broadcaster.unsubscribe(order_key, queue)
+        raise
 
     async def event_stream():
-        pubsub = redis.pubsub()
-        await pubsub.subscribe(channel)
         emitted = 0
         last_keepalive = time.monotonic()
         try:
@@ -110,25 +114,20 @@ async def stream_order_tracking(
             while True:
                 if await request.is_disconnected():
                     break
-                msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
-                if msg and msg.get("type") == "message":
-                    data_str = msg["data"] if isinstance(msg["data"], str) else json.dumps(msg["data"])
+                try:
+                    data_str = await asyncio.wait_for(queue.get(), timeout=1.0)
                     yield f"event: update\ndata: {data_str}\n\n"
                     last_keepalive = time.monotonic()
                     emitted += 1
                     if max_events is not None and emitted >= max_events:
                         return
-                else:
+                except asyncio.TimeoutError:
                     now_m = time.monotonic()
                     if now_m - last_keepalive >= 15.0:
                         yield ": keepalive\n\n"
                         last_keepalive = now_m
-                    await asyncio.sleep(0.05)
         finally:
-            try:
-                await pubsub.unsubscribe(channel)
-            finally:
-                await pubsub.aclose()
+            broadcaster.unsubscribe(order_key, queue)
 
     return StreamingResponse(
         event_stream(),

@@ -33,7 +33,7 @@ redis.call('PEXPIRE', key, window + 1000)
 return {1, limit - current - 1, 0}
 """
 
-EXEMPT_PATHS = {"/health", "/docs", "/openapi.json", "/redoc", "/favicon.ico"}
+EXEMPT_PATHS = {"/", "/health", "/docs", "/openapi.json", "/redoc", "/favicon.ico"}
 
 
 class SlidingWindowRateLimitMiddleware:

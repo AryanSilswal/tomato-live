@@ -358,7 +358,14 @@ async def dispatch_single_order(
         await redis.zrem("riders:last_seen", *set(stale_geo_members))
 
     if chosen_rider_id is None:
-        # No eligible rider right now -> non-blocking delayed retry
+        # Persist surge multiplier even when riders are momentarily exhausted, then retry non-blockingly
+        if surge_multiplier > 1.0:
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    "UPDATE orders SET surge_multiplier = $2, updated_at = NOW() WHERE id = $1",
+                    order_id,
+                    surge_multiplier,
+                )
         await redis.zadd("dispatch:retry_queue", {str(order_id): now + 1.5})
         return "retry_scheduled"
 
