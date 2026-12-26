@@ -17,7 +17,7 @@ Tomato Live handles high-throughput food order placement, HMAC-signed payment we
 | **M5** | Real-Time SSE Tracking & ETA | Implemented | `GET /api/orders/:id/track` (`text/event-stream`), initial snapshot, Redis Pub/Sub live updates, Haversine × 1.3 road-factor ETA, 15s keep-alive |
 | **M6** | Signed Payment Webhook | Implemented | Raw-byte HMAC-SHA256 `X-Signature: t=...,v1=...`, 300s timestamp replay window, `webhook_events` deduplication, `PAYMENT_REQUIRED` precondition |
 | **M7** | Tool-Grounded AI Support & Delay Triage | Implemented | `POST /api/support/ask` with `gemini-2.5-flash` + 3 live DB/Redis tool functions + deterministic grounded fallback; delay logs at `GET /api/ops/delays` |
-| **G1** | Dispatch Concurrency Integration Tests | Implemented | 19 integration tests in `tests/` covering multi-rider races, `capacity=2` under 5 concurrent accepts, post-timeout `409`, 20-way idempotency, SSE, AI tools |
+| **G1** | Dispatch Concurrency Integration Tests | Implemented | 20 integration tests in `tests/` covering multi-rider races, `capacity=2` under 5 concurrent accepts, post-timeout `409`, 20-way idempotency, multiplexed SSE, AI tools |
 | **G2** | City Load Simulator | Implemented | `scripts/simulator.py` simulating 100 moving riders & 300 concurrent orders with zero double-assignment & zero capacity-violation verification |
 | **Bonus 1** | Route Batching | Implemented | Co-assigns up to 2 route-aligned orders (`<= 1.5 km` to restaurant, `<= 2.5 km` drop-off detour) with shared `batch_id` & `is_batched=true` |
 | **Bonus 2** | Surge-Aware Assignment | Implemented | Real-time ~2.2 km geo-grid demand/supply surge multiplier (`1.0x–2.5x`), wider search radius under surge, exposed at `GET /api/metrics/surge` |
@@ -124,7 +124,7 @@ The container respects the `PORT` environment variable injected by Cloud Run / R
 | `GEMINI_API_KEY` | Google AI Studio key for `gemini-2.5-flash` | Optional; deterministic tool-grounded fallback engages if blank/rate-limited |
 | `GEMINI_MODEL` | Gemini model ID | Default `gemini-2.5-flash` |
 | `RATE_LIMIT_ENABLED` | Enable Redis sliding-window rate limiter | Default `true` |
-| `RATE_LIMIT_*_PER_MIN` | Per-actor requests/min limits | Tuned generously (`180` customer/rider, `600` restaurant, `20` support, `60` auth) |
+| `RATE_LIMIT_*_PER_MIN` | Per-actor requests/min limits | Tuned generously (`600` customer/rider, `1200` restaurant, `2000` admin, `20` support, `60` auth) |
 
 ---
 

@@ -38,56 +38,50 @@ async def compute_zone_surge(
         if cached is not None and (now - cached[0]) <= max_cache_age_sec:
             return cached[1]
 
+    geo_nearby = await redis.geosearch(
+        "riders:geo",
+        longitude=lng,
+        latitude=lat,
+        radius=3.5,
+        unit="km",
+        sort="ASC",
+    )
+    candidate_uuids: list[uuid.UUID] = []
+    if geo_nearby:
+        scores = await redis.zmscore("riders:last_seen", geo_nearby)
+        for rid_str, score in zip(geo_nearby, scores):
+            if score is not None and (now - float(score)) <= settings.rider_offline_seconds:
+                try:
+                    candidate_uuids.append(uuid.UUID(rid_str))
+                except ValueError:
+                    continue
+
     async with pool.acquire() as conn:
-        pending_ready_orders = int(
-            await conn.fetchval(
-                """
-                SELECT COUNT(*)
-                FROM orders o
-                JOIN restaurants r ON r.id = o.restaurant_id
-                WHERE o.status = 'READY'
-                  AND o.assigned_rider_id IS NULL
-                  AND ABS(r.lat - $1) <= 0.025
-                  AND ABS(r.lng - $2) <= 0.025
-                """,
-                lat,
-                lng,
-            )
-            or 0
-        )
-
-        geo_nearby = await redis.geosearch(
-            "riders:geo",
-            longitude=lng,
-            latitude=lat,
-            radius=3.5,
-            unit="km",
-            sort="ASC",
-        )
-        candidate_uuids: list[uuid.UUID] = []
-        if geo_nearby:
-            scores = await redis.zmscore("riders:last_seen", geo_nearby)
-            for rid_str, score in zip(geo_nearby, scores):
-                if score is not None and (now - float(score)) <= settings.rider_offline_seconds:
-                    try:
-                        candidate_uuids.append(uuid.UUID(rid_str))
-                    except ValueError:
-                        continue
-
-        free_online_riders = 0
-        if candidate_uuids:
-            free_online_riders = int(
-                await conn.fetchval(
-                    """
+        counts = await conn.fetchrow(
+            """
+            SELECT
+                (
+                    SELECT COUNT(*)
+                    FROM orders o
+                    JOIN restaurants r ON r.id = o.restaurant_id
+                    WHERE o.status = 'READY'
+                      AND o.assigned_rider_id IS NULL
+                      AND ABS(r.lat - $1) <= 0.025
+                      AND ABS(r.lng - $2) <= 0.025
+                ) AS pending_ready_orders,
+                (
                     SELECT COUNT(*)
                     FROM riders
-                    WHERE id = ANY($1::uuid[])
+                    WHERE id = ANY($3::uuid[])
                       AND active_order_count < capacity
-                    """,
-                    candidate_uuids,
-                )
-                or 0
-            )
+                ) AS free_online_riders
+            """,
+            lat,
+            lng,
+            candidate_uuids,
+        )
+    pending_ready_orders = int((counts["pending_ready_orders"] if counts else 0) or 0)
+    free_online_riders = int((counts["free_online_riders"] if counts else 0) or 0)
 
     ratio = pending_ready_orders / max(1, free_online_riders)
     raw_surge = 1.0 + max(0.0, ratio - 1.0) * 0.35
@@ -150,19 +144,6 @@ async def dispatch_single_order(
     now = time.time()
 
     async with pool.acquire() as conn:
-        order = await conn.fetchrow(
-            """
-            SELECT o.id, o.status, o.assigned_rider_id, o.delivery_lat, o.delivery_lng,
-                   r.lat AS rest_lat, r.lng AS rest_lng
-            FROM orders o
-            JOIN restaurants r ON r.id = o.restaurant_id
-            WHERE o.id = $1
-            """,
-            order_id,
-        )
-        if order is None or order["status"] != "READY" or order["assigned_rider_id"] is not None:
-            return "skip"
-
         # Expire any overdue PENDING offers on this order before evaluating next rider
         await conn.execute(
             """
@@ -172,26 +153,35 @@ async def dispatch_single_order(
             """,
             order_id,
         )
-
-        active_pending = await conn.fetchval(
+        order = await conn.fetchrow(
             """
-            SELECT id FROM dispatch_offers
-            WHERE order_id = $1 AND status = 'PENDING' AND expires_at > NOW()
+            SELECT o.id, o.status, o.assigned_rider_id, o.delivery_lat, o.delivery_lng,
+                   r.lat AS rest_lat, r.lng AS rest_lng,
+                   EXTRACT(EPOCH FROM (NOW() - COALESCE(o.ready_at, o.placed_at))) AS ready_age_sec,
+                   EXISTS(
+                       SELECT 1 FROM dispatch_offers
+                       WHERE order_id = o.id AND status = 'PENDING' AND expires_at > NOW()
+                   ) AS has_active_pending,
+                   COALESCE(
+                       ARRAY(
+                           SELECT DISTINCT rider_id::text
+                           FROM dispatch_offers
+                           WHERE order_id = o.id AND status IN ('EXPIRED', 'REJECTED')
+                       ),
+                       ARRAY[]::text[]
+                   ) AS tried_riders
+            FROM orders o
+            JOIN restaurants r ON r.id = o.restaurant_id
+            WHERE o.id = $1
             """,
             order_id,
         )
-        if active_pending is not None:
+        if order is None or order["status"] != "READY" or order["assigned_rider_id"] is not None:
+            return "skip"
+        if order["has_active_pending"]:
             return "already_pending"
-
-        tried_rows = await conn.fetch(
-            """
-            SELECT DISTINCT rider_id
-            FROM dispatch_offers
-            WHERE order_id = $1 AND status IN ('EXPIRED', 'REJECTED')
-            """,
-            order_id,
-        )
-        tried_riders = {str(r["rider_id"]) for r in tried_rows}
+        tried_riders = set(order["tried_riders"] or [])
+        ready_age_sec = float(order["ready_age_sec"] or 0.0)
 
     rest_lat = float(order["rest_lat"])
     rest_lng = float(order["rest_lng"])
@@ -366,7 +356,15 @@ async def dispatch_single_order(
                     order_id,
                     surge_multiplier,
                 )
-        await redis.zadd("dispatch:retry_queue", {str(order_id): now + 1.5})
+        if ready_age_sec < 180.0:
+            retry_delay = 1.5
+        elif ready_age_sec < 900.0:
+            retry_delay = 15.0
+        elif ready_age_sec < 3600.0:
+            retry_delay = 60.0
+        else:
+            return "abandoned_stale"
+        await redis.zadd("dispatch:retry_queue", {str(order_id): now + retry_delay})
         return "retry_scheduled"
 
     offer_id = uuid.uuid4()
@@ -375,27 +373,19 @@ async def dispatch_single_order(
     try:
         async with pool.acquire() as conn:
             async with conn.transaction():
-                locked_order = await conn.fetchrow(
+                locked_id = await conn.fetchval(
                     """
-                    SELECT id, status, assigned_rider_id
-                    FROM orders
-                    WHERE id = $1
-                    FOR UPDATE
+                    UPDATE orders
+                    SET surge_multiplier = $2, updated_at = NOW()
+                    WHERE id = $1 AND status = 'READY' AND assigned_rider_id IS NULL
+                    RETURNING id
                     """,
-                    order_id,
-                )
-                if (
-                    locked_order is None
-                    or locked_order["status"] != "READY"
-                    or locked_order["assigned_rider_id"] is not None
-                ):
-                    return "skip"
-
-                await conn.execute(
-                    "UPDATE orders SET surge_multiplier = $2, updated_at = NOW() WHERE id = $1",
                     order_id,
                     surge_multiplier,
                 )
+                if locked_id is None:
+                    return "skip"
+
                 row = await conn.fetchrow(
                     """
                     INSERT INTO dispatch_offers (

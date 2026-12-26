@@ -31,7 +31,10 @@ class DispatchWorkerManager:
     async def start(self) -> None:
         self._stop_event.clear()
         self._tasks = [
-            asyncio.create_task(self._dispatch_consumer_loop(), name="dispatch-consumer"),
+            *(
+                asyncio.create_task(self._dispatch_consumer_loop(), name=f"dispatch-consumer-{idx}")
+                for idx in range(4)
+            ),
             asyncio.create_task(self._offer_timeout_reaper_loop(), name="offer-timeout-reaper"),
             asyncio.create_task(self._offline_rider_reaper_loop(), name="offline-rider-reaper"),
         ]
