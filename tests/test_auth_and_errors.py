@@ -27,11 +27,33 @@ async def test_health_and_docs(client):
     assert docs.status_code == 200
     openapi = await client.get("/openapi.json")
     assert openapi.status_code == 200
-    paths = openapi.json()["paths"]
+    openapi_spec = openapi.json()
+    paths = openapi_spec["paths"]
     assert "/api/orders" in paths
     assert "/api/orders/{order_id}/track" in paths
     assert "/api/payments/webhook" in paths
     assert "/api/support/ask" in paths
+
+    # Verify HTTPBearer security scheme & security requirements on protected endpoints
+    security_schemes = openapi_spec.get("components", {}).get("securitySchemes", {})
+    assert "HTTPBearer" in security_schemes
+    assert security_schemes["HTTPBearer"]["type"] == "http"
+    assert security_schemes["HTTPBearer"]["scheme"] == "bearer"
+    for route_path, method in (
+        ("/api/auth/me", "get"),
+        ("/api/orders", "post"),
+        ("/api/orders/{order_id}/track", "get"),
+    ):
+        op = paths[route_path][method]
+        assert op.get("security") == [{"HTTPBearer": []}]
+        param_names = [p.get("name", "").lower() for p in op.get("parameters", [])]
+        assert "authorization" not in param_names
+
+    # Verify /api/payments/webhook documents JSON requestBody schema
+    wh_op = paths["/api/payments/webhook"]["post"]
+    wh_schema = wh_op["requestBody"]["content"]["application/json"]["schema"]
+    assert set(wh_schema["properties"].keys()) >= {"id", "type", "data"}
+    assert set(wh_schema["properties"]["data"]["properties"].keys()) >= {"order_id", "amount"}
 
 
 async def test_register_login_and_demo_accounts(client):

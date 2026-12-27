@@ -5,12 +5,19 @@ from dataclasses import dataclass
 from typing import Callable
 
 import asyncpg
-from fastapi import Depends, Header, Query, Request
+from fastapi import Depends, Query, Request
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.core.config import get_settings
 from app.core.errors import AppError
 from app.core.security import create_access_token, hash_password, verify_password, decode_access_token
 from app.schemas.auth import AuthResponse, LoginRequest, RegisterRequest, UserOut
+
+bearer_scheme = HTTPBearer(
+    auto_error=False,
+    bearerFormat="JWT",
+    description="JWT Bearer token obtained from POST /api/auth/login or /api/eval/actors",
+)
 
 
 @dataclass(frozen=True)
@@ -29,37 +36,23 @@ def _parse_bearer(authorization: str | None) -> str | None:
     return parts[1].strip()
 
 
-async def get_current_user(
-    authorization: str | None = Header(default=None),
-) -> CurrentUser:
-    """Authenticate caller from Authorization: Bearer <jwt> header."""
-    token = _parse_bearer(authorization)
-    if not token:
-        raise AppError(401, "UNAUTHORIZED", "Authentication required")
+def _extract_bearer_token(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None,
+) -> str | None:
+    if credentials is not None:
+        token = credentials.credentials.strip()
+        if not token:
+            raise AppError(401, "INVALID_AUTH_HEADER", "Authorization header must use Bearer <token>")
+        return token
 
-    settings = get_settings()
-    payload = decode_access_token(
-        token,
-        secret=settings.jwt_secret,
-        algorithm=settings.jwt_algorithm,
-    )
-    try:
-        user_id = uuid.UUID(str(payload["sub"]))
-    except ValueError as exc:
-        raise AppError(401, "INVALID_TOKEN", "Invalid user identifier in token") from exc
-
-    return CurrentUser(id=user_id, role=str(payload["role"]), email=str(payload.get("email", "")))
+    raw_auth = request.headers.get("authorization")
+    if raw_auth:
+        return _parse_bearer(raw_auth)
+    return None
 
 
-async def get_sse_user(
-    authorization: str | None = Header(default=None),
-    token: str | None = Query(default=None),
-) -> CurrentUser:
-    """Authenticate SSE clients via Authorization Bearer header or ?token=<jwt> query param."""
-    raw_token = _parse_bearer(authorization) if authorization else (token.strip() if token else None)
-    if not raw_token:
-        raise AppError(401, "UNAUTHORIZED", "Authentication token required via header or ?token=")
-
+def _decode_user_from_token(raw_token: str) -> CurrentUser:
     settings = get_settings()
     payload = decode_access_token(
         raw_token,
@@ -72,6 +65,31 @@ async def get_sse_user(
         raise AppError(401, "INVALID_TOKEN", "Invalid user identifier in token") from exc
 
     return CurrentUser(id=user_id, role=str(payload["role"]), email=str(payload.get("email", "")))
+
+
+async def get_current_user(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+) -> CurrentUser:
+    """Authenticate caller from Authorization: Bearer <jwt> header."""
+    token = _extract_bearer_token(request, credentials)
+    if not token:
+        raise AppError(401, "UNAUTHORIZED", "Authentication required")
+    return _decode_user_from_token(token)
+
+
+async def get_sse_user(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    token: str | None = Query(default=None),
+) -> CurrentUser:
+    """Authenticate SSE clients via Authorization Bearer header or ?token=<jwt> query param."""
+    raw_token = _extract_bearer_token(request, credentials)
+    if not raw_token:
+        raw_token = token.strip() if token else None
+    if not raw_token:
+        raise AppError(401, "UNAUTHORIZED", "Authentication token required via header or ?token=")
+    return _decode_user_from_token(raw_token)
 
 
 def require_roles(*allowed_roles: str) -> Callable[..., CurrentUser]:
