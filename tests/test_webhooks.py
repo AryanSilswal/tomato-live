@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
 
 from tests.conftest import sign_webhook
 
@@ -88,3 +89,19 @@ async def test_webhook_hmac_verification_and_replay_protection(client, seed_acto
     )
     assert replay_resp.status_code == 409
     assert replay_resp.json()["error"]["code"] == "WEBHOOK_REPLAYED"
+
+    # 7. Valid signed webhook for non-existent order -> 404 ORDER_NOT_FOUND (not 500 FK error)
+    missing_payload = json.dumps(
+        {
+            "id": "evt_missing_order_001",
+            "type": "payment.succeeded",
+            "data": {"order_id": str(uuid.uuid4()), "amount": 100.0},
+        }
+    ).encode("utf-8")
+    missing_resp = await client.post(
+        "/api/payments/webhook",
+        content=missing_payload,
+        headers={"X-Signature": sign_webhook(missing_payload)},
+    )
+    assert missing_resp.status_code == 404, missing_resp.text
+    assert missing_resp.json()["error"]["code"] == "ORDER_NOT_FOUND"

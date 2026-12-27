@@ -41,6 +41,13 @@ async def process_payment_webhook(
 
     async with pool.acquire() as conn:
         async with conn.transaction():
+            order_row = await conn.fetchrow(
+                "SELECT id, status, payment_status FROM orders WHERE id = $1 FOR UPDATE",
+                order_id,
+            )
+            if order_row is None:
+                raise AppError(404, "ORDER_NOT_FOUND", f"Order '{order_id}' not found")
+
             inserted = await conn.fetchrow(
                 """
                 INSERT INTO webhook_events (event_id, event_type, order_id, payload)
@@ -59,13 +66,6 @@ async def process_payment_webhook(
                     "WEBHOOK_REPLAYED",
                     f"Webhook event '{payload.id}' has already been processed",
                 )
-
-            order_row = await conn.fetchrow(
-                "SELECT id, status, payment_status FROM orders WHERE id = $1 FOR UPDATE",
-                order_id,
-            )
-            if order_row is None:
-                raise AppError(404, "ORDER_NOT_FOUND", f"Order '{order_id}' not found")
 
             new_payment_status = order_row["payment_status"]
             if payload.type == "payment.succeeded":
