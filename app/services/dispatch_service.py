@@ -107,7 +107,7 @@ async def compute_zone_surge(
         "updated_at": int(now),
     }
     await redis.hset("surge:zones", cell, json.dumps(snapshot))
-    await redis.expire("surge:zones", 3600)
+    await redis.expire("surge:zones", max(60, settings.surge_zone_ttl_seconds))
     if len(_SURGE_CELL_CACHE) > 2000:
         _SURGE_CELL_CACHE.clear()
     _SURGE_CELL_CACHE[cache_key] = (now, snapshot)
@@ -120,21 +120,37 @@ async def get_surge_metrics(
     lat: float | None = None,
     lng: float | None = None,
 ) -> dict[str, Any]:
-    """Return zone surge metrics for observability and surge-aware dispatch inspection."""
+    """Return fresh zone surge metrics and prune stale cells from Redis."""
+    settings = get_settings()
+    ttl_seconds = max(1, settings.surge_zone_ttl_seconds)
+    now = time.time()
+
     point_surge = None
     if lat is not None and lng is not None:
         point_surge = await compute_zone_surge(pool, redis, lat, lng)
 
     raw_zones = await redis.hgetall("surge:zones")
     zones: list[dict[str, Any]] = []
-    for raw_val in raw_zones.values():
+    stale_fields: list[str] = []
+    for field, raw_val in raw_zones.items():
         try:
-            zones.append(json.loads(raw_val))
-        except json.JSONDecodeError:
+            entry = json.loads(raw_val)
+            updated_at = float(entry.get("updated_at", 0))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            stale_fields.append(field)
             continue
+        if (now - updated_at) > ttl_seconds:
+            stale_fields.append(field)
+            continue
+        zones.append(entry)
+
+    if stale_fields:
+        await redis.hdel("surge:zones", *stale_fields)
 
     zones.sort(key=lambda z: z.get("surge_multiplier", 1.0), reverse=True)
     max_surge = max((z.get("surge_multiplier", 1.0) for z in zones), default=1.0)
+    if point_surge is not None:
+        max_surge = max(max_surge, float(point_surge.get("surge_multiplier", 1.0)))
     return {
         "max_surge_multiplier": max_surge,
         "active_zones": len(zones),

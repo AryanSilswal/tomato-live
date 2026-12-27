@@ -172,6 +172,33 @@ async def test_bonus_2_surge_metrics_and_multiplier(make_client):
     assert surge_data["max_surge_multiplier"] > 1.0
 
 
+async def test_bonus_2_stale_surge_zones_pruned(make_client):
+    import json
+    import time
+
+    client, app = await make_client({"SURGE_ZONE_TTL_SECONDS": "60"})
+    old_ts = int(time.time()) - 120
+    stale_snapshot = {
+        "cell": "10.00:20.00",
+        "lat": 10.0,
+        "lng": 20.0,
+        "pending_ready_orders": 9,
+        "free_online_riders": 0,
+        "demand_supply_ratio": 9.0,
+        "surge_multiplier": 2.5,
+        "updated_at": old_ts,
+    }
+    await app.state.redis.hset("surge:zones", "10.00:20.00", json.dumps(stale_snapshot))
+
+    resp = await client.get("/api/metrics/surge")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["active_zones"] == 0
+    assert data["max_surge_multiplier"] == 1.0
+    assert data["zones"] == []
+    assert await app.state.redis.hexists("surge:zones", "10.00:20.00") is False
+
+
 async def test_bonus_3_sliding_window_rate_limiter_429(make_client):
     client, _app = await make_client({"RATE_LIMIT_SUPPORT_PER_MIN": "3"})
     actors = (

@@ -34,6 +34,7 @@ class Settings(BaseSettings):
     dispatch_batch_max_restaurant_km: float = 1.5
     dispatch_batch_max_detour_km: float = 2.5
     surge_max_multiplier: float = 2.5
+    surge_zone_ttl_seconds: int = 300
 
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
