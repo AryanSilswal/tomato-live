@@ -83,28 +83,27 @@ The API will be live at `http://localhost:8000`, Swagger UI at `http://localhost
 
 ---
 
-## Cloud Deployment (Render / Google Cloud Run)
+## Cloud Deployment (Render + Neon PostgreSQL + Redis Cloud)
 
-### Render (Blueprint via `render.yaml`)
+Production is deployed as an async Docker container on **Render**, backed by **Neon PostgreSQL**, **Redis Cloud**, and **Google AI Studio (`gemini-2.5-flash`)**:
+
+- **Live Base URL:** `https://tomato-live-ocyy.onrender.com`
+- **Swagger UI:** `https://tomato-live-ocyy.onrender.com/docs`
+- **Health Check:** `https://tomato-live-ocyy.onrender.com/health`
+
+### Deploying on Render
 1. Push this repository to a **public** GitHub repo.
-2. In Render Dashboard, select **New -> Blueprint** and connect the repository (`render.yaml` provisions the Docker web service, PostgreSQL database, and Redis Key Value instance).
-3. In the web service **Environment** settings, set:
+2. Create a PostgreSQL database (e.g., **Neon**) and a Redis instance (e.g., **Redis Cloud**), or use the included `render.yaml` Blueprint.
+3. On Render, create a **Docker Web Service** pointing to the repository (`main` branch), and set these **Environment Variables**:
+   - `DATABASE_URL=<your-neon-postgres-connection-string>`
+   - `REDIS_URL=<your-redis-cloud-connection-string>`
+   - `JWT_SECRET=<strong-32-plus-char-random-secret>`
    - `ENABLE_EVAL_HOOKS=true`
    - `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`
-   - `GEMINI_API_KEY=<your-gemini-api-key>` (optional; deterministic tool-grounded fallback runs automatically if unset or rate-limited)
+   - `GEMINI_API_KEY=<your-google-ai-studio-api-key>` (optional; deterministic tool-grounded fallback engages automatically if unset or rate-limited)
 4. Verify `/health` returns `200 {"status": "ok", "postgres": "up", "redis": "up"}` in an incognito browser window.
 
-### Google Cloud Run
-```bash
-gcloud builds submit --tag gcr.io/<PROJECT_ID>/tomato-live
-gcloud run deploy tomato-live \
-  --image gcr.io/<PROJECT_ID>/tomato-live \
-  --platform managed \
-  --allow-unauthenticated \
-  --set-env-vars "APP_ENV=production,ENABLE_EVAL_HOOKS=true,PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test,RATE_LIMIT_ENABLED=true" \
-  --set-secrets "DATABASE_URL=...,REDIS_URL=...,JWT_SECRET=...,GEMINI_API_KEY=..."
-```
-The container respects the `PORT` environment variable injected by Cloud Run / Render.
+The container automatically binds to `0.0.0.0:$PORT` using the `PORT` environment variable injected by Render.
 
 ---
 
@@ -112,7 +111,7 @@ The container respects the `PORT` environment variable injected by Cloud Run / R
 
 | Variable | Description | Evaluation / Production Guidance |
 | --- | --- | --- |
-| `PORT` | HTTP server port | Default `8000` (overridden automatically by Render/Cloud Run) |
+| `PORT` | HTTP server port | Default `8000` (overridden automatically by Render) |
 | `DATABASE_URL` | PostgreSQL DSN for `asyncpg` | `postgresql://user:pass@host:5432/db` |
 | `REDIS_URL` | Standard TCP Redis URL | `redis://host:6379/0` or `rediss://...` |
 | `JWT_SECRET` | HS256 signing secret | Set a strong 32+ byte random secret in production |
